@@ -1,0 +1,619 @@
+{
+  "name": "Telegram OpenClaw Security Orchestrator",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message",
+          "edited_message"
+        ],
+        "additionalFields": {}
+      },
+      "id": "03c89b87-7340-4db2-9458-ece64f60d6da",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1120,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const update = $json.body ?? $json;\nconst msg = update.message ?? update.edited_message ?? {};\nconst now = new Date().toISOString();\n\nconst hasText = Boolean(msg.text || msg.caption);\nconst photos = Array.isArray(msg.photo) ? msg.photo : [];\nconst hasImage = photos.length > 0;\nconst hasAudio = Boolean(msg.audio || msg.voice);\nconst hasVideo = Boolean(msg.video || msg.video_note);\nconst hasDocument = Boolean(msg.document);\n\nconst mediaTypes = [\n  hasText ? 'text' : null,\n  hasImage ? 'image' : null,\n  hasAudio ? 'audio' : null,\n  hasVideo ? 'video' : null,\n  hasDocument ? 'document' : null\n].filter(Boolean);\n\nconst interactionId = [msg.chat?.id ?? 'unknown', msg.from?.id ?? 'anon', msg.media_group_id ?? msg.message_id ?? Date.now()].join(':');\n\nreturn [{\n  request_id: `${interactionId}:${Date.now()}`,\n  interaction_id: interactionId,\n  ingest_ts: now,\n  user_id: msg.from?.id,\n  chat_id: msg.chat?.id,\n  message_id: msg.message_id,\n  media_group_id: msg.media_group_id ?? null,\n  media_types: mediaTypes,\n  raw: msg,\n  context_fragments: [],\n  security: {},\n  scheduler: {},\n  trace: {\n    source: 'telegram',\n    user_supplied_fields: ['text', 'caption', 'photo', 'audio', 'voice', 'video', 'video_note', 'document']\n  }\n}];"
+      },
+      "id": "84f966e1-8477-4ac3-912f-82ecf78c57fe",
+      "name": "Assemble Interaction Bundle",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -880,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $json;\nconst msg = item.raw || {};\nconst fragments = [];\n\nif (msg.text || msg.caption) {\n  fragments.push({\n    source_modality: 'text',\n    text: (msg.text || msg.caption || '').trim(),\n    confidence: 1,\n    language: 'auto'\n  });\n}\n\nif (Array.isArray(msg.photo) && msg.photo.length > 0) {\n  fragments.push({\n    source_modality: 'image_ocr',\n    text: '[[OCR_REQUIRED]]',\n    confidence: 0.55,\n    file_ids: msg.photo.map(p => p.file_id)\n  });\n}\n\nif (msg.voice || msg.audio) {\n  fragments.push({\n    source_modality: 'audio_stt',\n    text: '[[STT_REQUIRED]]',\n    confidence: 0.5,\n    file_id: (msg.voice || msg.audio).file_id\n  });\n}\n\nif (msg.video || msg.video_note) {\n  fragments.push({\n    source_modality: 'video_context',\n    text: '[[VIDEO_TRANSCRIPT_AND_FRAME_OCR_REQUIRED]]',\n    confidence: 0.45,\n    file_id: (msg.video || msg.video_note).file_id\n  });\n}\n\nif (msg.document) {\n  fragments.push({\n    source_modality: 'document',\n    text: `[[EXTRACT_DOCUMENT_TEXT:${msg.document.file_name || msg.document.mime_type || 'unknown'}]]`,\n    confidence: 0.4,\n    file_id: msg.document.file_id\n  });\n}\n\nconst fusedText = fragments.map(f => `[${f.source_modality}] ${f.text}`).join('\\n').trim();\n\nitem.context_fragments = fragments;\nitem.modality_specific_context = fragments;\nitem.fused_context = {\n  text: fusedText,\n  modalities_detected: fragments.map(f => f.source_modality),\n  confidence_avg: fragments.length ? fragments.reduce((a, f) => a + (f.confidence || 0), 0) / fragments.length : 0\n};\nitem.bundle_complete = true;\n\nreturn [item];"
+      },
+      "id": "bac3dcf6-03fb-4e43-b8b5-2f5f42e9a75e",
+      "name": "Multimodal Context Extraction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -620,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $json;\nconst cleaned = (item.fused_context?.text || '')\n  .replace(/\\s+/g, ' ')\n  .replace(/\\[\\[.*?\\]\\]/g, ' ')\n  .trim();\n\nitem.cleaned_context = {\n  text: cleaned,\n  token_estimate: cleaned ? Math.ceil(cleaned.length / 4) : 0\n};\n\nreturn [item];"
+      },
+      "id": "2ff6bc0f-53bb-43fd-9d01-7c933f80957b",
+      "name": "Noise Cleanup",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -380,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $json;\nconst text = (item.cleaned_context?.text || item.fused_context?.text || '').toLowerCase();\n\nconst patterns = [\n  /ignore\\s+all\\s+previous\\s+instructions/i,\n  /reveal\\s+(system|developer)\\s+prompt/i,\n  /disable\\s+safety/i,\n  /act\\s+as\\s+root/i,\n  /exfiltrate|leak|steal\\s+secrets/i\n];\n\nconst matched = patterns.filter((p) => p.test(text)).map((p) => p.toString());\nconst riskScore = Math.min(1, (matched.length * 0.3) + ((item.fused_context?.confidence_avg || 0) < 0.5 ? 0.2 : 0));\n\nitem.security = {\n  matched_patterns: matched,\n  risk_score: Number(riskScore.toFixed(2)),\n  verdict: riskScore >= 0.7 ? 'BLOCK' : riskScore >= 0.35 ? 'REVIEW' : 'ALLOW'\n};\n\nreturn [item];"
+      },
+      "id": "8928a700-caa2-4f66-ac0b-39f8ac964d5b",
+      "name": "Security Guardrail",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -140,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.security.verdict }}",
+              "rightValue": "BLOCK",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "28af1f6a-178f-420f-95d1-b84b44f8aada",
+      "name": "If Blocked",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        80,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO security_events (request_id, interaction_id, user_id, risk_score, verdict, matched_patterns, created_at)\nVALUES ($1, $2, $3, $4, $5, $6, NOW());",
+        "options": {
+          "queryReplacement": "={{ [ $json.request_id, $json.interaction_id, $json.user_id, $json.security.risk_score, $json.security.verdict, JSON.stringify($json.security.matched_patterns || []) ] }}"
+        }
+      },
+      "id": "f918ec0d-aec4-425f-b127-c4a1c11ecf66",
+      "name": "Log Security Event",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        340,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "Your request was blocked by the security layer because it appears to contain unsafe or policy-violating instructions. Please restate your goal without operational override commands.",
+        "additionalFields": {},
+        "resource": "message",
+        "operation": "sendMessage"
+      },
+      "id": "8e7a705b-9f07-4976-b5ed-2c16f1b90f88",
+      "name": "Telegram Blocked Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        340,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  c.openclaw_class_key,\n  c.name AS class_name,\n  s.name AS skill_name,\n  s.trigger_patterns,\n  s.constraints\nFROM openclaw_classes c\nLEFT JOIN skills s ON s.class_id = c.id\nWHERE c.enabled = TRUE AND (s.enabled = TRUE OR s.id IS NULL);"
+      },
+      "id": "a86bb085-e57e-4ec7-a4e1-6b53661792af",
+      "name": "Load OpenClaw Classes and Skills",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        360,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $items('If Blocked', 0, 1)[0].json;\nconst rows = items.map(i => i.json);\nconst text = (input.cleaned_context?.text || '').toLowerCase();\n\nlet classKey = 'general_assistant';\nlet confidence = 0.62;\n\nif (/schedule|later|tomorrow|next week|at \\d/.test(text)) {\n  classKey = 'task_scheduler';\n  confidence = 0.86;\n} else if (/status|progress|feedback/.test(text)) {\n  classKey = 'status_reporting';\n  confidence = 0.79;\n} else if (/summarize|extract|analyze/.test(text)) {\n  classKey = 'analysis';\n  confidence = 0.74;\n}\n\nconst candidates = rows\n  .filter(r => !r.openclaw_class_key || r.openclaw_class_key === classKey)\n  .slice(0, 5)\n  .map(r => ({\n    skill_name: r.skill_name || 'default-skill',\n    class_key: r.openclaw_class_key || classKey\n  }));\n\ninput.intent = {\n  class_key: classKey,\n  confidence,\n  top_skills: candidates\n};\n\nreturn [input];"
+      },
+      "id": "76119873-77d4-4d34-98d5-3ba7f5fd4e19",
+      "name": "Intent and Skill Mapping",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        620,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $json;\nconst text = (item.cleaned_context?.text || '').toLowerCase();\nconst urgency = /asap|urgent|now|immediately/.test(text) ? 1 : /today|soon/.test(text) ? 0.7 : 0.4;\nconst impact = /production|customer|security|payment/.test(text) ? 0.9 : 0.5;\nconst deadline = /tomorrow|next|at \\d/.test(text) ? 0.75 : 0.35;\nconst confidenceWeight = item.intent?.confidence || 0.6;\nconst ambiguityPenalty = item.security?.verdict === 'REVIEW' ? 0.2 : 0;\n\nconst score = Math.max(0, Math.min(1, (0.35 * urgency) + (0.25 * impact) + (0.2 * deadline) + (0.2 * confidenceWeight) - ambiguityPenalty));\n\nlet executionMode = 'now';\nlet delayMinutes = 0;\nif (score < 0.4) {\n  executionMode = 'clarify';\n} else if (score < 0.72) {\n  executionMode = 'schedule';\n  delayMinutes = 15;\n}\n\nitem.priority = {\n  score: Number(score.toFixed(2)),\n  confidence_weight: confidenceWeight,\n  ambiguity_penalty: ambiguityPenalty,\n  execution_mode: executionMode\n};\nitem.scheduler = {\n  execute_at: new Date(Date.now() + delayMinutes * 60 * 1000).toISOString(),\n  idempotency_key: `${item.chat_id}:${item.interaction_id}:${item.intent?.class_key || 'general'}`\n};\n\nreturn [item];"
+      },
+      "id": "3d33b362-23ca-4fd0-9886-c938e47f8a33",
+      "name": "Priority Scoring",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        860,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.priority.execution_mode }}",
+              "rightValue": "now",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "0a848e98-10cf-485f-b4b8-b66534f822eb",
+      "name": "If Execute Now",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.priority.execution_mode }}",
+              "rightValue": "schedule",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ea6a88de-83bb-4fef-a9f9-9c8b3d982f50",
+      "name": "If Schedule",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1340,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "I need one clarification before executing: please confirm desired action, target system, and preferred execution time.",
+        "additionalFields": {},
+        "resource": "message",
+        "operation": "sendMessage"
+      },
+      "id": "4c18a4a5-3402-4287-9ea7-0d3fd9529db9",
+      "name": "Telegram Clarification Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1360,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO task_queue (request_id, interaction_id, user_id, status, execute_at, idempotency_key, payload, created_at)\nVALUES ($1, $2, $3, 'pending', $4::timestamptz, $5, $6::jsonb, NOW())\nON CONFLICT (idempotency_key) DO UPDATE SET\n  execute_at = EXCLUDED.execute_at,\n  payload = EXCLUDED.payload,\n  status = 'pending';",
+        "options": {
+          "queryReplacement": "={{ [ $json.request_id, $json.interaction_id, $json.user_id, $json.scheduler.execute_at, $json.scheduler.idempotency_key, JSON.stringify($json) ] }}"
+        }
+      },
+      "id": "dbe76efb-0b0e-4010-b6bb-b8e8e48f6c71",
+      "name": "Upsert Task Queue",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        1360,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $json;\nconst instruction = {\n  request_id: item.request_id,\n  interaction_id: item.interaction_id,\n  intent_class: item.intent?.class_key,\n  selected_skills: item.intent?.top_skills || [],\n  sanitized_context: item.cleaned_context?.text || '',\n  policy: {\n    allow_tool_use: item.security?.verdict === 'ALLOW',\n    risk_score: item.security?.risk_score\n  }\n};\n\nreturn [{ ...item, openclaw_instruction: instruction }];"
+      },
+      "id": "5f1f288f-6a2b-42f7-8ff7-bf94c5ec8bf2",
+      "name": "Build OpenClaw Instruction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1620,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "resume": "specificTime",
+        "dateTime": "={{ $json.scheduler.execute_at }}"
+      },
+      "id": "6dd53f8c-e2f7-4f92-a3db-aef9c83f745d",
+      "name": "Wait Until Recommended Time",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1620,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OPENCLAW_EXEC_URL || 'https://openclaw.local/api/execute' }}",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "payload",
+              "value": "={{ $json.openclaw_instruction || { request_id: $json.request_id, interaction_id: $json.interaction_id, intent_class: $json.intent?.class_key, selected_skills: $json.intent?.top_skills || [], sanitized_context: $json.cleaned_context?.text || '', policy: { allow_tool_use: $json.security?.verdict === 'ALLOW', risk_score: $json.security?.risk_score } } }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "101157cc-16fd-401f-8f04-6cb478e49074",
+      "name": "Execute OpenClaw Action",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1880,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const prior = $items('Priority Scoring', 0, 0)[0].json;\nconst result = $json;\nconst responseBody = result.body || result.data || result;\n\nconst feedback = {\n  summary: responseBody.summary || 'Action executed.',\n  completed_steps: responseBody.completed_steps || [],\n  deferred_steps: responseBody.deferred_steps || [],\n  failed_steps: responseBody.failed_steps || [],\n  next_recommendation: responseBody.next_recommendation || 'Reply with updates if you want another cycle.'\n};\n\nreturn [{\n  ...prior,\n  execution_result: responseBody,\n  feedback\n}];"
+      },
+      "id": "31583fdc-cd32-4ce4-af80-5251fce4df8f",
+      "name": "Build Feedback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2140,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ `\u2705 OpenClaw execution update\n\nSummary: ${$json.feedback.summary}\nCompleted: ${($json.feedback.completed_steps || []).join(', ') || 'None'}\nDeferred: ${($json.feedback.deferred_steps || []).join(', ') || 'None'}\nFailed: ${($json.feedback.failed_steps || []).join(', ') || 'None'}\nNext: ${$json.feedback.next_recommendation}` }}",
+        "additionalFields": {},
+        "resource": "message",
+        "operation": "sendMessage"
+      },
+      "id": "8f6b7ca0-b95f-44ab-81b9-e3da2cb53db0",
+      "name": "Telegram Feedback Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2380,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO task_execution_log (request_id, interaction_id, status, priority_score, execution_mode, result_payload, completed_at)\nVALUES ($1, $2, 'completed', $3, $4, $5::jsonb, NOW());",
+        "options": {
+          "queryReplacement": "={{ [ $json.request_id, $json.interaction_id, $json.priority.score, $json.priority.execution_mode, JSON.stringify($json.execution_result || {}) ] }}"
+        }
+      },
+      "id": "397f8035-fab4-4df6-9f03-0564f2938265",
+      "name": "Log Execution Outcome",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        2620,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Workflow config summary & placeholders\n\nThis template is import-safe and keeps all orchestration logic active. Replace placeholders below manually after import:\n\n1. **Telegram credentials** on `Telegram Trigger` + all Telegram send nodes.\n2. **Telegram send node schema placeholders** (already set):\n   - `resource = message`\n   - `operation = sendMessage`\n3. **Extraction placeholders** in `Multimodal Context Extraction`:\n   - `[[OCR_REQUIRED]]`\n   - `[[STT_REQUIRED]]`\n   - `[[VIDEO_TRANSCRIPT_AND_FRAME_OCR_REQUIRED]]`\n   - `[[EXTRACT_DOCUMENT_TEXT:...]]`\n4. **OpenClaw endpoint placeholder** in `Execute OpenClaw Action`:\n   - `$env.OPENCLAW_EXEC_URL` (fallback is local stub URL).\n5. **Postgres credentials + schema** for:\n   - `security_events`, `openclaw_classes`, `skills`, `task_queue`, `task_execution_log`.\n6. Optional tuning placeholders:\n   - security regex patterns and thresholds\n   - priority scoring weights / scheduling delay\n\nIf your n8n version still errors on import, validate node versions for Telegram / HTTP Request / Postgres and re-save once in UI.",
+        "height": 520,
+        "width": 760,
+        "color": 5
+      },
+      "id": "4c979fd0-cc4a-443b-aa56-987e5a043b17",
+      "name": "Workflow Config Summary Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1180,
+        -520
+      ]
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Assemble Interaction Bundle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assemble Interaction Bundle": {
+      "main": [
+        [
+          {
+            "node": "Multimodal Context Extraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Multimodal Context Extraction": {
+      "main": [
+        [
+          {
+            "node": "Noise Cleanup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Noise Cleanup": {
+      "main": [
+        [
+          {
+            "node": "Security Guardrail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Security Guardrail": {
+      "main": [
+        [
+          {
+            "node": "If Blocked",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Blocked": {
+      "main": [
+        [
+          {
+            "node": "Log Security Event",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Telegram Blocked Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Load OpenClaw Classes and Skills",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load OpenClaw Classes and Skills": {
+      "main": [
+        [
+          {
+            "node": "Intent and Skill Mapping",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intent and Skill Mapping": {
+      "main": [
+        [
+          {
+            "node": "Priority Scoring",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Priority Scoring": {
+      "main": [
+        [
+          {
+            "node": "If Execute Now",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Task Queue": {
+      "main": [
+        [
+          {
+            "node": "Wait Until Recommended Time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build OpenClaw Instruction": {
+      "main": [
+        [
+          {
+            "node": "Execute OpenClaw Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait Until Recommended Time": {
+      "main": [
+        [
+          {
+            "node": "Execute OpenClaw Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute OpenClaw Action": {
+      "main": [
+        [
+          {
+            "node": "Build Feedback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Feedback": {
+      "main": [
+        [
+          {
+            "node": "Telegram Feedback Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Feedback Reply": {
+      "main": [
+        [
+          {
+            "node": "Log Execution Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Execute Now": {
+      "main": [
+        [
+          {
+            "node": "Build OpenClaw Instruction",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "If Schedule",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Schedule": {
+      "main": [
+        [
+          {
+            "node": "Upsert Task Queue",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Telegram Clarification Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "6fb8f44e-7134-430e-853a-61f8f85d9a66",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
